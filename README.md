@@ -7,8 +7,8 @@
 
 目前資料來源：
 
-- `codes_api`：Bot 直接呼叫 `codes.yar.gg` 的後端 API
-- `github_snapshot`：GitHub Actions 產出 snapshot，VPS Bot 再讀 `REMOTE_SNAPSHOT_URL`（可選）
+- `codes_api`：Bot 先讀 `https://codes-feed.yar.gg/codes.json`，失敗時回退到 `https://codes.yar.gg/api/codes`，再不行才試舊 worker
+- `github_snapshot`：GitHub Actions 產出 snapshot，當 `codes_api` 失敗時，VPS Bot 會再讀 `REMOTE_SNAPSHOT_URL`（可選）
 
 ## 系統架構
 
@@ -21,9 +21,10 @@
   - 儲存目前每個兌換碼的最終狀態
   - 保留觀測紀錄與面板訊息狀態
 - `Codes API`
-  - 拉取有效/過期清單
+  - 先拉 `codes-feed.yar.gg/codes.json`
+  - 失敗時回退 `codes.yar.gg/api/codes`
 - `GitHub Actions Snapshot`
-  - 定期在 GitHub runner 拉取 codes API
+  - 定期在 GitHub runner 拉取 codes feed
   - 產生 `codes_snapshot.json`
   - 發佈到 `snapshot-cache` 分支供 VPS 讀取
 - `Watchtower`
@@ -33,12 +34,13 @@
 
 ```text
 GitHub Actions
-  -> 拉取 codes API
+  -> 拉取 codes feed
   -> 產生 codes_snapshot.json
   -> 發佈到 snapshot-cache 分支
 
 VPS Bot
-  -> 讀取 REMOTE_SNAPSHOT_URL
+  -> 優先讀 codes feed / site api
+  -> 失敗時讀取 REMOTE_SNAPSHOT_URL
   -> reconcile 到 SQLite
   -> Discord 公告新有效碼 / 更新面板
 ```
@@ -114,8 +116,8 @@ pip install -e .[dev]
 ```env
 DISCORD_TOKEN=your-discord-bot-token
 DISCORD_CHANNEL_ID=123456789012345678
-CODES_API_URL=https://codes-backend-prod.wwmcodes.workers.dev/v1/codes
-REMOTE_SNAPSHOT_URL=
+CODES_API_URL=https://codes-feed.yar.gg/codes.json
+REMOTE_SNAPSHOT_URL=https://raw.githubusercontent.com/MaxFung76/wwm-code-monitor-dc-bot/snapshot-cache/codes_snapshot.json
 DATABASE_PATH=data/redeem_codes.db
 MONITOR_INTERVAL_MINUTES=60
 REQUEST_TIMEOUT_SECONDS=20
@@ -129,8 +131,8 @@ REQUEST_TIMEOUT_SECONDS=20
 DISCORD_TOKEN=your-discord-bot-token
 DISCORD_CHANNEL_ID=123456789012345678
 DISCORD_GUILD_ID=123456789012345678
-CODES_API_URL=https://codes-backend-prod.wwmcodes.workers.dev/v1/codes
-REMOTE_SNAPSHOT_URL=https://raw.githubusercontent.com/<owner>/<repo>/snapshot-cache/codes_snapshot.json
+CODES_API_URL=https://codes-feed.yar.gg/codes.json
+REMOTE_SNAPSHOT_URL=https://raw.githubusercontent.com/MaxFung76/wwm-code-monitor-dc-bot/snapshot-cache/codes_snapshot.json
 DATABASE_PATH=data/redeem_codes.db
 MONITOR_INTERVAL_MINUTES=60
 REQUEST_TIMEOUT_SECONDS=20
@@ -149,9 +151,10 @@ IMAGE_NAME=ghcr.io/<owner>/<repo>:latest
   - 讓 slash command 同步到指定伺服器
   - 有設定時，`/setup_buttons` 與 `/sync_now` 會比較快出現
 - `CODES_API_URL`
-  - `codes.yar.gg` 後端 API（正式環境為 `codes-backend-prod.wwmcodes.workers.dev`）
+  - 預設為 `https://codes-feed.yar.gg/codes.json`
+  - Bot 會在內部自動補上 `https://codes.yar.gg/api/codes` 與舊 worker fallback
 - `REMOTE_SNAPSHOT_URL`
-  - 若有設定，bot 會優先讀這份 JSON，再 fallback 到 `CODES_API_URL`
+  - 若有設定，bot 會在 `CODES_API_URL` 整串來源都失敗後，再讀這份 JSON
 - `DATABASE_PATH`
   - SQLite 檔案位置
 - `MONITOR_INTERVAL_MINUTES`
@@ -268,8 +271,8 @@ cp .env.example .env
 ```env
 DISCORD_TOKEN=your-discord-bot-token
 DISCORD_CHANNEL_ID=123456789012345678
-CODES_API_URL=https://codes-backend-prod.wwmcodes.workers.dev/v1/codes
-REMOTE_SNAPSHOT_URL=
+CODES_API_URL=https://codes-feed.yar.gg/codes.json
+REMOTE_SNAPSHOT_URL=https://raw.githubusercontent.com/MaxFung76/wwm-code-monitor-dc-bot/snapshot-cache/codes_snapshot.json
 MONITOR_INTERVAL_MINUTES=60
 REQUEST_TIMEOUT_SECONDS=20
 USE_REGISTRY_IMAGE=false
@@ -278,13 +281,13 @@ IMAGE_NAME=wwm-codebot:local
 
 `docker-compose.yml` 會自動把資料庫路徑設成 `/app/data/redeem_codes.db`，並把主機上的 `./data` 掛進容器，所以 SQLite 會持久化保留。
 
-如果你想減少對外部 API 的依賴，建議改用 GitHub Actions 產生 snapshot，再讓 VPS 讀取：
+如果你想減少單一來源故障的影響，建議把 GitHub Actions 產生的 snapshot 一起設上，讓 VPS 有安全網：
 
 ```env
-REMOTE_SNAPSHOT_URL=https://raw.githubusercontent.com/<owner>/<repo>/snapshot-cache/codes_snapshot.json
+REMOTE_SNAPSHOT_URL=https://raw.githubusercontent.com/MaxFung76/wwm-code-monitor-dc-bot/snapshot-cache/codes_snapshot.json
 ```
 
-預設 `codes_api` 為主；若 `CODES_API_URL` 連線失敗且有設定 `REMOTE_SNAPSHOT_URL`，才會 fallback 到 snapshot。
+預設 `codes_api` 為主；若 `codes-feed -> codes.yar.gg/api/codes -> 舊 worker` 都失敗，才會 fallback 到 snapshot。
 
 ### 4. 使用 `deploy.sh` 一鍵部署
 
@@ -415,7 +418,7 @@ docker compose logs -f watchtower
 
 用途：
 
-- 每 60 分鐘在 GitHub runner 拉取 codes API
+- 每 60 分鐘在 GitHub runner 拉取 codes feed
 - 產生 `codes_snapshot.json`
 - 發佈到 `snapshot-cache` 分支
 
@@ -447,7 +450,7 @@ schedule:
 3. 成功後把 VPS `.env` 設成：
 
 ```env
-REMOTE_SNAPSHOT_URL=https://raw.githubusercontent.com/<owner>/<repo>/snapshot-cache/codes_snapshot.json
+REMOTE_SNAPSHOT_URL=https://raw.githubusercontent.com/MaxFung76/wwm-code-monitor-dc-bot/snapshot-cache/codes_snapshot.json
 ```
 
 4. 重啟 VPS bot：
@@ -469,7 +472,7 @@ https://raw.githubusercontent.com/<owner>/<repo>/snapshot-cache/codes_snapshot.j
 2. 確認 VPS `.env` 已設：
 
 ```env
-REMOTE_SNAPSHOT_URL=https://raw.githubusercontent.com/<owner>/<repo>/snapshot-cache/codes_snapshot.json
+REMOTE_SNAPSHOT_URL=https://raw.githubusercontent.com/MaxFung76/wwm-code-monitor-dc-bot/snapshot-cache/codes_snapshot.json
 ```
 
 3. 重啟 bot：
@@ -498,7 +501,7 @@ docker compose restart wwm-codebot
 ### 12. 部署注意事項
 
 - 這是 Discord Bot，不需要開放 HTTP port。
-- 請確認 VPS 出站網路可連到 `discord.com` 與 `codes-backend-prod.wwmcodes.workers.dev`。
+- 請確認 VPS 出站網路可連到 `discord.com`、`codes-feed.yar.gg` 與 `codes.yar.gg`。
 - 若你要自動重開機恢復，`restart: unless-stopped` 已經會自動拉起容器。
 - 若同時使用 `./deploy.sh` 與 `watchtower`，建議明確區分用途：
   - `./deploy.sh` 負責手動更新原始碼後重建或拉新版本

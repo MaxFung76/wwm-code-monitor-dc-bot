@@ -17,7 +17,17 @@ from wwm_codebot.discord_bot import (
 from wwm_codebot.models import CodeSnapshot, CodeStatus, RedeemCode
 from wwm_codebot.snapshot_io import snapshot_from_json, snapshot_to_json
 from wwm_codebot.storage import Storage
-from wwm_codebot.yar import DEFAULT_API_URL, LEGACY_API_URL, PROD_API_URL, parse_yar_codes, resolve_api_url
+from wwm_codebot.yar import (
+    DEFAULT_API_URL,
+    LEGACY_API_URL,
+    LEGACY_PROD_API_URL,
+    PROD_API_URL,
+    SITE_API_URL,
+    YarCodesMonitor,
+    build_api_candidate_urls,
+    parse_yar_codes,
+    resolve_api_url,
+)
 
 
 def test_parse_yar_codes_marks_active_and_expired() -> None:
@@ -38,7 +48,24 @@ def test_resolve_api_url_upgrades_legacy_backend_url() -> None:
     assert DEFAULT_API_URL == PROD_API_URL
     assert resolve_api_url("") == PROD_API_URL
     assert resolve_api_url(LEGACY_API_URL) == PROD_API_URL
+    assert resolve_api_url(LEGACY_PROD_API_URL) == PROD_API_URL
     assert resolve_api_url(PROD_API_URL) == PROD_API_URL
+    assert resolve_api_url(SITE_API_URL) == SITE_API_URL
+
+
+def test_build_api_candidate_urls_prefers_feed_then_site_then_workers() -> None:
+    assert build_api_candidate_urls("") == [
+        PROD_API_URL,
+        SITE_API_URL,
+        LEGACY_PROD_API_URL,
+        LEGACY_API_URL,
+    ]
+    assert build_api_candidate_urls(SITE_API_URL) == [
+        SITE_API_URL,
+        PROD_API_URL,
+        LEGACY_PROD_API_URL,
+        LEGACY_API_URL,
+    ]
 
 
 def test_extract_codes_from_text_normalizes_and_dedupes() -> None:
@@ -422,3 +449,49 @@ def test_fetch_primary_monitor_snapshot_falls_back_to_snapshot_when_api_fails() 
 
     assert mode == "github_snapshot"
     assert primary_snapshot == expected_snapshot
+
+
+def test_yar_monitor_falls_back_between_api_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {
+        "updatedAt": "2026-12-28T15:29:45.167Z",
+        "active": [{"code": "feedcode88"}],
+        "expired": [],
+    }
+    attempted_urls: list[str] = []
+
+    class FakeResponse:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        def raise_for_status(self) -> None:
+            if self.url == PROD_API_URL:
+                request = httpx.Request("GET", self.url)
+                response = httpx.Response(503, request=request)
+                raise httpx.HTTPStatusError("503 Service Unavailable", request=request, response=response)
+
+        def json(self) -> dict[str, object]:
+            return payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        async def get(self, url: str, follow_redirects: bool = True) -> FakeResponse:
+            attempted_urls.append(url)
+            return FakeResponse(url)
+
+    monkeypatch.setattr("wwm_codebot.yar.httpx.AsyncClient", FakeAsyncClient)
+
+    import asyncio
+
+    snapshot = asyncio.run(YarCodesMonitor(timeout_seconds=5).fetch_snapshot())
+
+    assert attempted_urls[:2] == [PROD_API_URL, SITE_API_URL]
+    assert snapshot.source_url == SITE_API_URL
+    assert [item.code for item in snapshot.codes] == ["FEEDCODE88"]

@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CODES_API_URL: https://codes-backend-prod.wwmcodes.workers.dev/v1/codes
+  CODES_API_URL: https://codes-feed.yar.gg/codes.json
   REQUEST_TIMEOUT_SECONDS: "20"
 
 jobs:

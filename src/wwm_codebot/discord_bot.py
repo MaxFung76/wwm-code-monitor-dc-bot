@@ -508,10 +508,12 @@ class RedeemCodeBot(commands.Bot):
             if announced:
                 await self.announce_new_codes(announced, title="監控來源發現新兌換碼")
         except Exception as exc:
+            print(
+                f"Monitor failed: reason={reason} {type(exc).__name__} {exc}",
+                flush=True,
+            )
             channel = await self.resolve_channel(await self.get_panel_channel_id())
-            if channel is not None:
-                return
-            else:
+            if channel is None:
                 print(
                     f"Monitor failed and channel not resolved: {type(exc).__name__} {exc}",
                     flush=True,

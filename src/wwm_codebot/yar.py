@@ -9,16 +9,27 @@ from .code_utils import normalize_code
 from .models import CodeSnapshot, CodeStatus, RedeemCode
 
 
+SITE_API_URL = "https://codes.yar.gg/api/codes"
 LEGACY_API_URL = "https://codes-backend.wwmcodes.workers.dev/v1/codes"
-PROD_API_URL = "https://codes-backend-prod.wwmcodes.workers.dev/v1/codes"
+LEGACY_PROD_API_URL = "https://codes-backend-prod.wwmcodes.workers.dev/v1/codes"
+PROD_API_URL = "https://codes-feed.yar.gg/codes.json"
 DEFAULT_API_URL = PROD_API_URL
 
 
 def resolve_api_url(api_url: str) -> str:
     normalized = api_url.strip()
-    if not normalized or normalized == LEGACY_API_URL:
+    if not normalized or normalized in {LEGACY_API_URL, LEGACY_PROD_API_URL}:
         return PROD_API_URL
     return normalized
+
+
+def build_api_candidate_urls(api_url: str) -> list[str]:
+    primary = resolve_api_url(api_url)
+    candidates = [primary]
+    for fallback_url in (PROD_API_URL, SITE_API_URL, LEGACY_PROD_API_URL, LEGACY_API_URL):
+        if fallback_url not in candidates:
+            candidates.append(fallback_url)
+    return candidates
 
 
 def parse_yar_codes(data: dict[str, Any], source_url: str) -> CodeSnapshot:
@@ -73,10 +84,18 @@ class YarCodesMonitor:
             ),
             "Accept": "application/json,text/plain;q=0.9,*/*;q=0.8",
         }
+        last_error: Exception | None = None
         async with httpx.AsyncClient(timeout=self.timeout_seconds, headers=headers) as client:
-            response = await client.get(self.api_url, follow_redirects=True)
-            response.raise_for_status()
-            payload = response.json()
-        if not isinstance(payload, dict):
-            raise RuntimeError("codes API returned a non-object payload.")
-        return parse_yar_codes(payload, self.api_url)
+            for candidate_url in build_api_candidate_urls(self.api_url):
+                try:
+                    response = await client.get(candidate_url, follow_redirects=True)
+                    response.raise_for_status()
+                    payload = response.json()
+                    if not isinstance(payload, dict):
+                        raise RuntimeError("codes API returned a non-object payload.")
+                    return parse_yar_codes(payload, candidate_url)
+                except Exception as exc:
+                    last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("codes API fetch failed without a captured exception.")
